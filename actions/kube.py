@@ -9,6 +9,8 @@ import shlex
 
 from flask import Flask
 
+from actions.slices import split_hosts
+
 app = Flask(__name__)
 
 if not os.environ.get('AFTL_ENV'):
@@ -216,36 +218,70 @@ class Kubernetes:
         return self.batch_api.replace_namespaced_cron_job(cron_name, namespace, cron_job)
 
     def setup_job(self, host=None, playbook=None, group=None):
+        """
+        starts a single job (one pod) for the given host limit
+        :param host: host limit of the run (comma separated), or None for no limit
+        :return: name of the created Job
+        """
+        return self._create_jobs(host_limits=[host], playbook=playbook, group=group)[0]
+
+    def setup_jobs(self, host_slices, playbook=None, group=None):
+        """
+        starts one job (one pod) per slice, each slice limits Ansible to its own hosts
+        see actions/slices.py split_hosts(): 50 hosts split into 5 slices -> 5 pods with 10 hosts each
+        :param host_slices: list of host lists, one list per job
+        :return: list of created Job names, in slice order
+        """
+        return self._create_jobs(
+            host_limits=[",".join(slice_hosts) for slice_hosts in host_slices],
+            playbook=playbook,
+            group=group,
+        )
+
+    def _create_jobs(self, host_limits, playbook=None, group=None):
+        """
+        creates one Job per host limit, each owned by the suspended CronJob
+        :param host_limits: list of --limit values (comma separated hosts or None), one per job
+        :return: list of created Job names in the same order
+        """
         namespace = app.config['RUNNER']['kube_namespace']
         runner_name = app.config['RUNNER']['name']
         # create namespace if not exists
         self.create_namespace(namespace=namespace)
-        # create container for this run
-        runner_container = self.create_container(
-            image=app.config['RUNNER']['image'],
-            name=runner_name,
-            host=host,
-            playbook=playbook,
-            group=group
-        )
-        # create a pod template spec
-        pod_name = f"pod-{runner_name}-{self.random_id}"
-        pod_spec = self.create_pod_template(pod_name=pod_name, container=runner_container)
-        # the CronJob keeps the history of runs
-        cron_name = runner_name
-        cron_job = self.ensure_cronjob(namespace, cron_name, pod_spec)
-        # create a job owned by the CronJob, so its history limit applies to it
-        job_name = f"{runner_name}-{self.random_id}"
-        _job = self.create_job(job_name=job_name, pod_template=pod_spec)
-        _job.metadata.owner_references = [
-            client.V1OwnerReference(
-                api_version="batch/v1",
-                kind="CronJob",
-                name=cron_job.metadata.name,
-                uid=cron_job.metadata.uid,
-                controller=True,
-                block_owner_deletion=True,
+        job_count = len(host_limits)
+        job_names = []
+        cron_job = None
+        for index, host in enumerate(host_limits, start=1):
+            # a single job keeps the plain name, slices get a -1, -2, ... suffix
+            run_id = self.random_id if job_count == 1 else f"{self.random_id}-{index}"
+            # create container for this run
+            runner_container = self.create_container(
+                image=app.config['RUNNER']['image'],
+                name=runner_name,
+                host=host,
+                playbook=playbook,
+                group=group
             )
-        ]
-        # execute job
-        self.batch_api.create_namespaced_job(namespace, _job)
+            # create a pod template spec
+            pod_name = f"pod-{runner_name}-{run_id}"
+            pod_spec = self.create_pod_template(pod_name=pod_name, container=runner_container)
+            # the CronJob keeps the history of runs (created once, by the first slice)
+            if cron_job is None:
+                cron_job = self.ensure_cronjob(namespace, runner_name, pod_spec)
+            # create a job owned by the CronJob, so its history limit applies to it
+            job_name = f"{runner_name}-{run_id}"
+            _job = self.create_job(job_name=job_name, pod_template=pod_spec)
+            _job.metadata.owner_references = [
+                client.V1OwnerReference(
+                    api_version="batch/v1",
+                    kind="CronJob",
+                    name=cron_job.metadata.name,
+                    uid=cron_job.metadata.uid,
+                    controller=True,
+                    block_owner_deletion=True,
+                )
+            ]
+            # execute job
+            self.batch_api.create_namespaced_job(namespace, _job)
+            job_names.append(job_name)
+        return job_names

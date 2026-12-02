@@ -1,4 +1,4 @@
-FROM python:3.13-alpine
+FROM python:3.15-alpine
 
 # UID/GID of the runtime user; set them to your host user so a 0600 kubeconfig is readable
 ARG PYAFTL_UID=1000
