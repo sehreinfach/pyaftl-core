@@ -17,6 +17,6 @@ def log_job_start(host=None, group=None, playbook=None):
     timestamp = datetime.now().isoformat(timespec="seconds")
     with closing(sqlite3.connect(DB_PATH)) as con, con:
         con.execute(
-            'INSERT INTO "runner-log" ("timestamp", "host", "group_name", "playbook") VALUES (?, ?, ?, ?)',
+            'INSERT INTO "runner_log" ("timestamp", "host", "group_name", "playbook") VALUES (?, ?, ?, ?)',
             (timestamp, host, group, playbook),
         )
