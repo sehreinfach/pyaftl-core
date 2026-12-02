@@ -21,8 +21,8 @@ run the container
 ```bash
 docker run -d --name pyaftl-core -p 5000:5000 \
   -v "$HOME/.kube/config:/home/pyaftl/.kube/config:ro" \
-  -v pyaftl-workspace:/app/workspace \
-  -v pyaftl-data:/app/data \
+  -v workspace:/app/workspace \
+  -v data:/app/data \
   pyaftl-core:latest
 ```
 
@@ -67,7 +67,7 @@ docker compose down
 | GET    | `/update/repo/ansible` | clones or pulls the Ansible git repo into `workspace/`      |
 | GET    | `/kube/prepare`        | creates the Kubernetes namespace and runner ConfigMap       |
 | POST   | `/job/run/single`      | starts one Ansible runner, optionally limited to one host   |
-| POST   | `/job/run/group`       | starts one Ansible runner for an inventory group            |
+| POST   | `/job/run/group`       | starts Ansible runners for an inventory group, optionally split over several pods (`slices`)            |
 
 Parameters for the POST routes can be sent as form data (`-F`) or as a JSON body (`-H 'Content-Type: application/json' -d '{...}'`).
 
@@ -174,7 +174,7 @@ Functions: `Kubernetes.setup_job(host, playbook)`, `build_runner_cmd(host, playb
 
 ## `POST /job/run/group`
 
-Starts one Ansible runner for an inventory group. Both parameters are required.
+Starts Ansible runners for an inventory group. `playbook` and `group` are required, `slices` is optional (default `1`).
 
 | parameter  | required | meaning                                                                                                   |
 |------------|----------|-----------------------------------------------------------------------------------------------------------|
@@ -182,6 +182,19 @@ Starts one Ansible runner for an inventory group. Both parameters are required.
 | `group`    | yes      | the inventory `groups/<group>.ini` is used; only letters, digits, `-` and `_` are allowed                 |
 
 The hosts listed under the sections `[linux]` and `[home]` in `groups/<group>.ini` are collected (duplicates removed) and passed to Ansible as `--limit host1,host2,...`.
+
+| parameter | required | default | meaning |
+|-----------|----------|---------|---------|
+| `slices`  | no       | `1`     | number of pods to start; the hosts are split evenly over them, each pod runs Ansible for its own hosts only |
+
+Slicing spreads one run over several pods, so the hosts are processed in parallel:
+
+- `slices=5` with 50 hosts: 5 pods with 10 hosts each
+- `slices=10` with 50 hosts: 10 pods with 5 hosts each
+- `slices=3` with 50 hosts: 3 pods with 17, 17 and 16 hosts (the larger slices come first)
+- `slices` must be a whole number `>= 1` and must not be greater than the number of hosts, otherwise the request is rejected with `400`.
+
+Each pod gets its own Kubernetes `Job` and its own line in the job log (`/job/log`).
 
 Example inventory section:
 
@@ -208,6 +221,14 @@ curl -s -X POST -H 'Content-Type: application/json' \
   http://localhost:5000/job/run/group
 ```
 
+Examples with 5 pods:
+
+```bash
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d '{"playbook": "linux", "group": "linux", "slices": 5}' \
+  http://localhost:5000/job/run/group
+```
+
 Responses:
 
 | status | body                                                                 | cause                                                |
@@ -216,20 +237,23 @@ Responses:
 | 400    | `{"error": "parameters 'playbook' and 'group' are required"}`        | a parameter is missing                               |
 | 400    | `{"error": "invalid group name: '...'"}`                             | the group name contains invalid characters           |
 | 400    | `{"error": "no hosts found under [linux] or [home] in group ..."}`   | the inventory has no hosts in those sections         |
+| 400    | `{"error": "slices must be an integer >= 1"}`                       | `slices` is not a whole number >= 1                   |
+| 400    | `{"error": "slices (...) must not be greater than the number of hosts (...)"}` | more slices than hosts                  |
 | 404    | `{"error": "group not found: ..."}`                                  | `groups/<group>.ini` does not exist in `workspace/`  |
 
-Functions: `read_group_hosts(group)`, `Kubernetes.setup_job(host, playbook, group)`.
+Functions: `read_group_hosts(group)`, `split_hosts(hosts, slices)`, `Kubernetes.setup_jobs(host_slices, playbook, group)`.
 
 ---
 
 ## Kubernetes job handling
 
-Each run is a Kubernetes `Job` created from a suspended `CronJob` named after `RUNNER.name`:
+Each run is one or more Kubernetes `Job`s created from a suspended `CronJob` named after `RUNNER.name`. A run has one Job per slice, and each Job has its own pod:
 
 - The CronJob has `suspend: true`, so it never starts runs on a schedule. It only holds the job template.
 - It has `successfulJobsHistoryLimit: 2`, so the cluster keeps the last two successful runs and deletes older ones, including their pods.
 - Each Job has a controller owner reference to the CronJob, which lets the CronJob controller apply that limit.
 - Failed Jobs are not limited by this setting (`failedJobsHistoryLimit` is not set, so Kubernetes uses its default of 1).
+- Job names are `<RUNNER.name>-<id>` for a single run. For a run with `slices` > 1 they are `<RUNNER.name>-<id>-1`, `<RUNNER.name>-<id>-2`, and so on.
 
 Each Job's pod runs the same script: it clones the Ansible repo from the ConfigMap, then runs `ansible-playbook` with the inventory, playbook and `--limit` value from the request.
 
@@ -250,6 +274,51 @@ kubectl -n aftl logs job/<job-name>
 ### `actions/git.py`
 
 - `git_pull(repo)`: clones the repo `repo` (for example `"ansible"`) into `workspace/<path>`, or pulls it if it already exists.
+- `_git_ssl_options(repo)`: builds the `-c` overrides used for TLS verification, see below.
+
+#### TLS verification options
+
+By default, clone/pull use normal TLS verification. This can be relaxed or pointed at a custom CA bundle via `GIT` in `etc/config.json`:
+
+| key                                | scope       | meaning                                                                 |
+|-------------------------------------|-------------|--------------------------------------------------------------------------|
+| `GIT.ssl_verify`                    | global      | `false` disables TLS verification (`http.sslVerify=false`) for all repos |
+| `GIT.<repo>.ssl_verify`             | per-repo    | overrides the global `ssl_verify` for this repo                          |
+| `GIT.ssl_ca_info`                   | global      | path to a custom CA bundle (`http.sslCAInfo`), used only if verification is enabled |
+| `GIT.<repo>.ssl_ca_info`            | per-repo    | overrides the global `ssl_ca_info` for this repo                         |
+
+Resolution order (most specific wins): per-repo `ssl_verify` > global `ssl_verify` (default `true`) > per-repo `ssl_ca_info` > global `ssl_ca_info`. If `ssl_verify` resolves to `false`, `ssl_ca_info` is ignored.
+
+Example:
+
+```json
+{
+  "GIT": {
+    "access_token": "...",
+    "ssl_ca_info": "/etc/ssl/certs/BIT_Proxy_Root_CA_01.pem",
+    "ansible": {
+      "repo_url": "repo.isc-ejpd.admin.ch/stash/scm/infraet/ansible-eap23.git",
+      "branch": "master",
+      "path": "ansible"
+    },
+    "internal-test-repo": {
+      "repo_url": "self-signed.internal/scm/test.git",
+      "branch": "main",
+      "path": "test",
+      "ssl_verify": false
+    }
+  }
+}
+```
+
+In this example all repos use the custom CA bundle by default, except `internal-test-repo`, which disables verification entirely.
+
+Note: the Docker image already appends `BIT_Proxy_Root_CA_01.pem` to the system CA bundle (see `Dockerfile`), so `ssl_ca_info` is normally only needed outside that container, or to point at a different CA per repo.
+
+### `actions/slices.py`
+
+- `parse_slices(value)`: validates the `slices` parameter. Missing or empty means `1`. Raises `ValueError` for anything that is not a whole number `>= 1`.
+- `split_hosts(hosts, slices)`: splits the hosts into `slices` contiguous chunks whose sizes differ by at most one. Raises `ValueError` if `slices` is `< 1` or `> len(hosts)`.
 
 ### `actions/kube.py`
 
@@ -262,3 +331,4 @@ kubectl -n aftl logs job/<job-name>
 - `Kubernetes.create_job(job_name, pod_template)`: builds a `Job` with `backoff_limit=1`.
 - `Kubernetes.ensure_cronjob(namespace, cron_name, pod_template)`: creates or updates the suspended CronJob.
 - `Kubernetes.setup_job(host, playbook, group)`: ensures the namespace and CronJob exist, then creates one owned Job for this run.
+- `Kubernetes.setup_jobs(host_slices, playbook, group)`: like `setup_job`, but creates one owned Job and pod per slice (list of host lists). Returns the Job names in slice order.
